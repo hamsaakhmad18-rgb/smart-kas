@@ -2253,7 +2253,7 @@
                 <div class="grid grid-cols-2 gap-2.5">
                     <div>
                         <label class="block text-xs font-semibold sk-muted mb-1">Saldo Dialokasikan (Rp)</label>
-                        <input type="number" id="pocketBalance" required min="0" value="0" class="w-full rounded-xl sk-input px-3 py-2.5 text-sm font-bold">
+                        <input type="number" id="pocketBalance" required min="0" value="0" placeholder="Misal: 200000" class="w-full rounded-xl sk-input px-3 py-2.5 text-sm font-bold">
                     </div>
                     <div>
                         <label class="block text-xs font-semibold sk-muted mb-1">Target Nominal (Rp)</label>
@@ -3002,14 +3002,142 @@
         function saveLadder() { safeWriteJSON(STORAGE_KEY_LADDER, ladderSteps); }
         function saveBudgets() { safeWriteJSON(STORAGE_KEY_BUDGETS, budgets); }
 
+        // Normalisasi angka nominal agar tahan terhadap string berformat (misal: "200.000" / "Rp 200.000")
+        function parseCurrencyNumber(val) {
+            if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+            if (val === null || val === undefined) return 0;
+            const str = String(val).trim();
+            if (!str) return 0;
+            if (/^[-+]?(?:rp\.?\s*)?\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?$/i.test(str)) {
+                const cleaned = str.replace(/rp\.?\s*/i, '').replace(/[.,](?=\d{3}(?:\D|$))/g, '').replace(',', '.');
+                const n = Number(cleaned);
+                return Number.isFinite(n) ? n : 0;
+            }
+            const cleaned = str.replace(/[^\d.,-]/g, '').replace(',', '.');
+            const n = Number(cleaned);
+            return Number.isFinite(n) ? n : 0;
+        }
+
+        // Normalisasi kategori lama kantong/rekening ke kunci kanonis 7 Tangga
+        function normalizeLadderCategory(raw) {
+            const val = String(raw || '').trim().toLowerCase();
+            if (!val) return '';
+            if (val === 'saving_10m' || val === 'emergency' || val === 'operasional' || val === 'goal') return val;
+            if (/(saving|tabung|tangga[\s_-]*1|10[\s_-]*jt|10[\s_-]*juta)/.test(val)) return 'saving_10m';
+            if (/(emergency|darurat|tangga[\s_-]*3)/.test(val)) return 'emergency';
+            if (/(operasional|operational|harian|makan|jajan)/.test(val)) return 'operasional';
+            if (/(goal|impian|target|upgrade|wish|hp)/.test(val)) return 'goal';
+            return val;
+        }
+
+        // Migrasi otomatis data rekening agar ladderCategory memakai kunci kanonis
+        function normalizeAccounts(rawAccounts) {
+            if (!Array.isArray(rawAccounts)) return { list: [], changed: true };
+            let changed = false;
+            const list = rawAccounts.map(acc => {
+                if (!acc || typeof acc !== 'object') {
+                    changed = true;
+                    return null;
+                }
+                const normCat = normalizeLadderCategory(acc.ladderCategory || acc.category || '');
+                if ((acc.ladderCategory || '') !== normCat) changed = true;
+                return { ...acc, ladderCategory: normCat };
+            }).filter(Boolean);
+            return { list, changed };
+        }
+
+        // Migrasi otomatis data kantong versi lama agar saldo & kategori selalu tersinkron
+        function normalizePockets(rawPockets) {
+            if (!Array.isArray(rawPockets)) return { list: [], changed: true };
+            let changed = false;
+            const list = rawPockets.map((p, idx) => {
+                if (!p || typeof p !== 'object') {
+                    changed = true;
+                    return null;
+                }
+                const rawBalance = p.balance !== undefined ? p.balance
+                    : (p.amount !== undefined ? p.amount
+                    : (p.saldo !== undefined ? p.saldo
+                    : (p.nominal !== undefined ? p.nominal : p.current)));
+                const balance = Math.max(0, parseCurrencyNumber(rawBalance));
+
+                const rawTarget = p.target !== undefined ? p.target : (p.targetAmount !== undefined ? p.targetAmount : 0);
+                const target = Math.max(0, parseCurrencyNumber(rawTarget));
+
+                const rawCat = p.category !== undefined ? p.category
+                    : (p.ladderCategory !== undefined ? p.ladderCategory
+                    : (p.type !== undefined ? p.type
+                    : (p.kategori !== undefined ? p.kategori : p.goalType)));
+                const category = normalizeLadderCategory(rawCat) || 'operasional';
+
+                const accountId = p.accountId || p.accId || p.walletId || (accounts[0]?.id || '');
+                const name = String(p.name || p.title || 'Kantong').trim() || 'Kantong';
+                const id = p.id || ('pkt-mig-' + Date.now() + '-' + idx);
+
+                if (
+                    p.balance !== balance ||
+                    p.target !== target ||
+                    p.category !== category ||
+                    p.accountId !== accountId ||
+                    p.name !== name ||
+                    p.id !== id
+                ) {
+                    changed = true;
+                }
+                return { ...p, id, accountId, name, balance, target, category };
+            }).filter(Boolean);
+            return { list, changed };
+        }
+
+        // Migrasi otomatis data 7 Tangga versi lama agar step.key selalu cocok dengan perhitungan progress
+        function normalizeLadderSteps(rawSteps) {
+            if (!Array.isArray(rawSteps) || rawSteps.length === 0) {
+                return { list: DEFAULT_LADDER.map(step => ({ ...step })), changed: true };
+            }
+            let changed = rawSteps.length !== DEFAULT_LADDER.length;
+            const list = DEFAULT_LADDER.map((def, idx) => {
+                const match = rawSteps.find(s => s && Number(s.id) === def.id) || rawSteps[idx] || {};
+                const targetVal = match.target !== undefined ? Math.max(0, parseCurrencyNumber(match.target)) : def.target;
+                const titleVal = (typeof match.title === 'string' && match.title.trim()) ? match.title.trim() : def.title;
+                const descVal = typeof match.desc === 'string' ? match.desc : def.desc;
+                const doneVal = !!match.done;
+                const skippedVal = !!match.skipped;
+
+                if (
+                    Number(match.id) !== def.id ||
+                    match.key !== def.key ||
+                    match.target !== targetVal ||
+                    match.title !== titleVal ||
+                    match.desc !== descVal ||
+                    match.done !== doneVal ||
+                    match.skipped !== skippedVal
+                ) {
+                    changed = true;
+                }
+                return {
+                    id: def.id,
+                    key: def.key,
+                    title: titleVal,
+                    desc: descVal,
+                    target: targetVal,
+                    done: doneVal,
+                    skipped: skippedVal
+                };
+            });
+            return { list, changed };
+        }
+
         function loadData() {
-            accounts = safeReadJSON(STORAGE_KEY_ACC, []);
-            if (!Array.isArray(accounts) || accounts.length === 0) {
+            const accNorm = normalizeAccounts(safeReadJSON(STORAGE_KEY_ACC, []));
+            accounts = accNorm.list;
+            if (accounts.length === 0) {
                 accounts = [
                     { id: 'acc-cash', name: 'Uang Tunai', type: 'cash', ladderCategory: '' },
                     { id: 'acc-bca', name: 'Bank BCA', type: 'bank', ladderCategory: '' },
                     { id: 'acc-ewallet', name: 'Dompet Digital', type: 'ewallet', ladderCategory: '' }
                 ];
+                saveAccounts();
+            } else if (accNorm.changed) {
                 saveAccounts();
             }
 
@@ -3019,22 +3147,57 @@
             recurringRules = safeReadJSON(STORAGE_KEY_REC, []);
             if (!Array.isArray(recurringRules)) recurringRules = [];
 
-            pockets = safeReadJSON(STORAGE_KEY_POCKETS, []);
-            if (!Array.isArray(pockets)) pockets = [];
+            const pocketNorm = normalizePockets(safeReadJSON(STORAGE_KEY_POCKETS, []));
+            pockets = pocketNorm.list;
+            if (pocketNorm.changed) savePockets();
 
             debts = safeReadJSON(STORAGE_KEY_DEBTS, []);
             if (!Array.isArray(debts)) debts = [];
 
-            ladderSteps = safeReadJSON(STORAGE_KEY_LADDER, []);
-            if (!Array.isArray(ladderSteps) || ladderSteps.length !== 7) {
-                ladderSteps = DEFAULT_LADDER.map(step => ({ ...step }));
-                saveLadder();
-            }
+            const ladderNorm = normalizeLadderSteps(safeReadJSON(STORAGE_KEY_LADDER, []));
+            ladderSteps = ladderNorm.list;
+            if (ladderNorm.changed) saveLadder();
 
             const loadedBudgets = safeReadJSON(STORAGE_KEY_BUDGETS, {});
             budgets = (loadedBudgets && typeof loadedBudgets === 'object' && !Array.isArray(loadedBudgets)) ? loadedBudgets : {};
         }
+        // Rincian sumber saldo (kantong + sisa rekening) untuk kategori 7 Tangga tertentu (tanpa hitung ganda)
+        function getLadderCategoryBreakdown(categoryKey) {
+            const targetKey = normalizeLadderCategory(categoryKey);
+            const sources = [];
 
+            const matchedPockets = pockets.filter(p => normalizeLadderCategory(p.category) === targetKey);
+            const pocketTotal = matchedPockets.reduce((sum, p) => {
+                const amt = Math.max(0, parseCurrencyNumber(p.balance));
+                if (amt > 0) {
+                    sources.push(`${p.name || 'Kantong'} (${getAccountName(p.accountId)}: ${formatRupiah(amt)})`);
+                }
+                return sum + amt;
+            }, 0);
+
+            const accountRemainderTotal = accounts
+                .filter(a => normalizeLadderCategory(a.ladderCategory) === targetKey)
+                .reduce((sum, acc) => {
+                    const accBal = getAccountBalance(acc.id);
+                    const allocatedInAcc = pockets
+                        .filter(p => p.accountId === acc.id)
+                        .reduce((s, p) => s + Math.max(0, parseCurrencyNumber(p.balance)), 0);
+                    const rem = Math.max(0, accBal - allocatedInAcc);
+                    if (rem > 0) {
+                        sources.push(`Sisa ${acc.name} (${formatRupiah(rem)})`);
+                    }
+                    return sum + rem;
+                }, 0);
+
+            return { total: pocketTotal + accountRemainderTotal, sources, pocketCount: matchedPockets.length };
+        }
+
+        // Menjumlahkan saldo dari kantong berkategori tertentu + saldo sisa rekening (tanpa hitung ganda)
+        function getLadderCategoryTotal(categoryKey) {
+            return getLadderCategoryBreakdown(categoryKey).total;
+        }
+
+        // Menghitung saldo akhir sebuah rekening dari seluruh riwayat transaksi (termasuk pindah saldo)
         function getAccountBalance(accountId) {
             return transactions.reduce((balance, tx) => {
                 const amt = Number(tx.amount) || 0;
@@ -3075,25 +3238,6 @@
             });
 
             return { income, expense, catTotals };
-        }
-
-        // Menjumlahkan saldo dari kantong berkategori tertentu + saldo sisa rekening (tanpa hitung ganda)
-        function getLadderCategoryTotal(categoryKey) {
-            const pocketTotal = pockets
-                .filter(p => p.category === categoryKey)
-                .reduce((sum, p) => sum + (Number(p.balance) || 0), 0);
-
-            const accountRemainderTotal = accounts
-                .filter(a => a.ladderCategory === categoryKey)
-                .reduce((sum, acc) => {
-                    const accBal = getAccountBalance(acc.id);
-                    const allocatedInAcc = pockets
-                        .filter(p => p.accountId === acc.id)
-                        .reduce((s, p) => s + (Number(p.balance) || 0), 0);
-                    return sum + Math.max(0, accBal - allocatedInAcc);
-                }, 0);
-
-            return pocketTotal + accountRemainderTotal;
         }
 
         // Jalankan otomatis jadwal transaksi bulanan yang sudah jatuh tempo
@@ -3798,7 +3942,7 @@ Teks: "${rawText}"`;
             const cfg = accountTypeConfig[acc.type] || accountTypeConfig.cash;
             const totalBal = getAccountBalance(accountId);
             const accPockets = pockets.filter(p => p.accountId === accountId);
-            const allocatedBal = accPockets.reduce((sum, p) => sum + (Number(p.balance) || 0), 0);
+            const allocatedBal = accPockets.reduce((sum, p) => sum + Math.max(0, parseCurrencyNumber(p.balance)), 0);
             const unallocatedBal = totalBal - allocatedBal;
 
             const iconWrap = document.getElementById('detailAccIconWrap');
@@ -3827,14 +3971,17 @@ Teks: "${rawText}"`;
             } else {
                 const catLabels = { saving_10m: 'Tangga 1', emergency: 'Tangga 3', operasional: 'Operasional', goal: 'Impian' };
                 listEl.innerHTML = accPockets.map(pkt => {
-                    const pct = pkt.target > 0 ? Math.min(100, Math.round((pkt.balance / pkt.target) * 100)) : 100;
+                    const pktBal = Math.max(0, parseCurrencyNumber(pkt.balance));
+                    const pktTarget = Math.max(0, parseCurrencyNumber(pkt.target));
+                    const pktCat = normalizeLadderCategory(pkt.category) || 'operasional';
+                    const pct = pktTarget > 0 ? Math.min(100, Math.round((pktBal / pktTarget) * 100)) : 100;
                     return `
                         <div class="p-3.5 rounded-2xl sk-card-alt space-y-2">
                             <div class="flex items-start justify-between gap-2">
                                 <div class="min-w-0">
                                     <div class="flex items-center gap-1.5">
                                         <p class="text-xs font-extrabold truncate">${escapeHTML(pkt.name)}</p>
-                                        <span class="text-[9px] font-bold px-2 py-0.5 rounded-full sk-badge-primary">${catLabels[pkt.category] || 'Kantong'}</span>
+                                        <span class="text-[9px] font-bold px-2 py-0.5 rounded-full sk-badge-primary">${catLabels[pktCat] || 'Kantong'}</span>
                                     </div>
                                     <p class="text-[10px] sk-muted mt-0.5">${pct}% dari target</p>
                                 </div>
@@ -3844,10 +3991,10 @@ Teks: "${rawText}"`;
                                 </div>
                             </div>
                             <div class="flex items-baseline justify-between gap-2">
-                                <span class="text-sm font-extrabold">${formatRupiah(pkt.balance)}</span>
-                                ${pkt.target > 0 ? `<span class="text-[10px] sk-muted">/ ${formatRupiah(pkt.target)}</span>` : ''}
+                                <span class="text-sm font-extrabold">${formatRupiah(pktBal)}</span>
+                                ${pktTarget > 0 ? `<span class="text-[10px] sk-muted">/ ${formatRupiah(pktTarget)}</span>` : ''}
                             </div>
-                            ${pkt.target > 0 ? `<div class="w-full h-2 sk-progress-track rounded-full overflow-hidden"><div class="h-full sk-progress-fill rounded-full transition-all" style="width:${pct}%"></div></div>` : ''}
+                            ${pktTarget > 0 ? `<div class="w-full h-2 sk-progress-track rounded-full overflow-hidden"><div class="h-full sk-progress-fill rounded-full transition-all" style="width:${pct}%"></div></div>` : ''}
                         </div>
                     `;
                 }).join('');
@@ -3878,9 +4025,9 @@ Teks: "${rawText}"`;
                 editInput.value = pkt.id;
                 accSelect.value = pkt.accountId;
                 nameEl.value = pkt.name || '';
-                balEl.value = Number(pkt.balance) || 0;
-                targetEl.value = Number(pkt.target) || 0;
-                catEl.value = pkt.category || 'saving_10m';
+                balEl.value = Math.max(0, parseCurrencyNumber(pkt.balance));
+                targetEl.value = Math.max(0, parseCurrencyNumber(pkt.target));
+                catEl.value = normalizeLadderCategory(pkt.category) || 'operasional';
             } else {
                 titleEl.textContent = 'Tambah Kantong Baru';
                 editInput.value = '';
@@ -3955,9 +4102,9 @@ Teks: "${rawText}"`;
             const editId = document.getElementById('pocketEditId')?.value || '';
             const accountId = document.getElementById('pocketAccountId')?.value || '';
             const name = document.getElementById('pocketName')?.value.trim() || '';
-            const balance = Math.max(0, Number(document.getElementById('pocketBalance')?.value) || 0);
-            const target = Math.max(0, Number(document.getElementById('pocketTarget')?.value) || 0);
-            const category = document.getElementById('pocketCategory')?.value || 'saving_10m';
+            const balance = Math.max(0, parseCurrencyNumber(document.getElementById('pocketBalance')?.value));
+            const target = Math.max(0, parseCurrencyNumber(document.getElementById('pocketTarget')?.value));
+            const category = normalizeLadderCategory(document.getElementById('pocketCategory')?.value) || 'saving_10m';
 
             if (!accountId || !name) {
                 showToast('Pilih rekening dan isi nama kantong terlebih dahulu.', 'warning');
@@ -3988,6 +4135,10 @@ Teks: "${rawText}"`;
             closePocketModal();
             updateUI();
 
+            if (!document.getElementById('ladderModal')?.classList.contains('hidden')) {
+                renderLadder();
+            }
+
             // Perbarui tampilan detail rekening jika sedang terbuka
             const targetAccToRefresh = activeDetailAccountId || accountId;
             if (!document.getElementById('accountDetailModal')?.classList.contains('hidden')) {
@@ -4003,6 +4154,9 @@ Teks: "${rawText}"`;
                 pockets = pockets.filter(p => p.id !== id);
                 savePockets();
                 updateUI();
+                if (!document.getElementById('ladderModal')?.classList.contains('hidden')) {
+                    renderLadder();
+                }
                 if (activeDetailAccountId && !document.getElementById('accountDetailModal')?.classList.contains('hidden')) {
                     openAccountDetailModal(activeDetailAccountId);
                 }
@@ -4432,20 +4586,21 @@ Teks: "${rawText}"`;
         function getLadderStepProgress(step, ctx) {
             const { monthlyBase, totalBalance, totalDebt, saving10m, emergency, goal, monthIncome, monthExpense } = ctx;
             let current = 0;
-            let target = Number(step.target) || 0;
+            let target = parseCurrencyNumber(step.target);
             let detail = '';
 
             if (step.skipped) {
                 return { current: 0, target: 0, pct: 100, detail: 'Dilewati (bisa diaktifkan lagi)', completed: false };
             }
 
-            switch (step.key) {
+            const stepKey = step.key || (DEFAULT_LADDER.find(d => d.id === Number(step.id))?.key) || '';
+            switch (stepKey) {
                 case 'saving_10m':
                     target = target > 0 ? target : 10000000;
                     current = saving10m;
                     detail = `${formatRupiah(current)} / ${formatRupiah(target)}`;
                     break;
-                case 'debt':
+                case 'debt': {
                     current = totalDebt;
                     if (debts.length === 0 && totalDebt <= 0) {
                         detail = step.done ? 'Bebas utang konsumtif!' : 'Belum ada utang tercatat';
@@ -4455,12 +4610,13 @@ Teks: "${rawText}"`;
                     const paid = Math.max(0, totalOrig - totalDebt);
                     const debtPct = totalOrig > 0 ? Math.min(100, Math.round((paid / totalOrig) * 100)) : 0;
                     return { current: paid, target: totalOrig, pct: debtPct, detail: `Sisa utang: ${formatRupiah(totalDebt)}`, completed: totalDebt <= 0 };
+                }
                 case 'emergency':
                     target = target > 0 ? target : monthlyBase * 3;
                     current = emergency;
                     detail = `${formatRupiah(current)} / ${formatRupiah(target)}`;
                     break;
-                case 'invest':
+                case 'invest': {
                     const investRate = monthIncome > 0 ? Math.max(0, Math.round(((monthIncome - monthExpense) / monthIncome) * 100)) : 0;
                     if (target > 0) {
                         current = Math.max(0, monthIncome - monthExpense);
@@ -4470,6 +4626,7 @@ Teks: "${rawText}"`;
                         return { current: investRate, target: 20, pct: Math.min(100, Math.round((investRate / 20) * 100)), detail, completed: step.done || investRate >= 20 };
                     }
                     break;
+                }
                 case 'education':
                     target = target > 0 ? target : 50000000;
                     current = goal;
@@ -4562,6 +4719,22 @@ Teks: "${rawText}"`;
 
             listEl.innerHTML = ladderSteps.map(step => {
                 const prog = getLadderStepProgress(step, ctx);
+                const stepKey = step.key || (DEFAULT_LADDER.find(d => d.id === Number(step.id))?.key) || '';
+                const sourceMap = {
+                    saving_10m: 'saving_10m',
+                    emergency: 'emergency',
+                    education: 'goal',
+                    kpr: parseCurrencyNumber(step.target) > 0 ? 'goal' : ''
+                };
+                const sourceKey = sourceMap[stepKey] || '';
+                const breakdown = (!step.skipped && sourceKey) ? getLadderCategoryBreakdown(sourceKey) : null;
+                const sourceNote = breakdown
+                    ? (breakdown.sources.length > 0
+                        ? `Terhubung: ${breakdown.sources.join(' + ')}`
+                        : (stepKey === 'saving_10m'
+                            ? 'Tips: buat kantong berkategori "Tabungan Rp 10 Juta (Tangga 1)" di dalam rekening.'
+                            : (stepKey === 'emergency' ? 'Tips: buat kantong berkategori "Dana Darurat (Tangga 3)" di dalam rekening.' : '')))
+                    : '';
                 const statusBadge = step.skipped
                     ? '<span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-500/20 sk-muted">Skip</span>'
                     : (prog.completed
@@ -4596,6 +4769,7 @@ Teks: "${rawText}"`;
                         <div class="space-y-1">
                             <p class="text-[11px] font-semibold" style="color: var(--primary-text);">${escapeHTML(prog.detail)}</p>
                             ${!step.skipped ? `<div class="w-full h-2 rounded-full sk-progress-track overflow-hidden"><div class="h-full rounded-full sk-progress-fill transition-all duration-300" style="width:${prog.pct}%"></div></div>` : ''}
+                            ${sourceNote ? `<p class="text-[10px] sk-muted mt-0.5 leading-snug">${escapeHTML(sourceNote)}</p>` : ''}
                         </div>
                     </div>
                 `;
@@ -5148,14 +5322,13 @@ Teks: "${rawText}"`;
                     if (!Array.isArray(data.accounts) || !Array.isArray(data.transactions)) {
                         throw new Error('Format file backup tidak valid');
                     }
-                    accounts = data.accounts.length > 0 ? data.accounts : accounts;
+                    const importedAcc = normalizeAccounts(data.accounts.length > 0 ? data.accounts : accounts);
+                    accounts = importedAcc.list.length > 0 ? importedAcc.list : accounts;
                     transactions = data.transactions;
                     recurringRules = Array.isArray(data.recurringRules) ? data.recurringRules : [];
-                    pockets = Array.isArray(data.pockets) ? data.pockets : [];
+                    pockets = normalizePockets(Array.isArray(data.pockets) ? data.pockets : []).list;
                     debts = Array.isArray(data.debts) ? data.debts : [];
-                    ladderSteps = (Array.isArray(data.ladderSteps) && data.ladderSteps.length === 7)
-                        ? data.ladderSteps
-                        : DEFAULT_LADDER.map(s => ({ ...s }));
+                    ladderSteps = normalizeLadderSteps(data.ladderSteps).list;
                     budgets = (data.budgets && typeof data.budgets === 'object' && !Array.isArray(data.budgets)) ? data.budgets : {};
 
                     saveAccounts();
